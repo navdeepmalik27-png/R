@@ -1,0 +1,76 @@
+name: Build Prism System APK
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Locate source
+        shell: bash
+        run: |
+          if [ -f settings.gradle ] && [ -f app/build.gradle ]; then
+            echo 'PROJECT=.' >> "$GITHUB_ENV"
+          else
+            shopt -s nullglob
+            archives=(Prism_System*.zip)
+            if [ "${#archives[@]}" -ne 1 ]; then
+              echo 'Expected exactly one Prism_System source ZIP'
+              ls -la
+              exit 1
+            fi
+            unzip -q "${archives[0]}" -d prism-src
+            test -f prism-src/settings.gradle
+            test -f prism-src/app/build.gradle
+            echo 'PROJECT=prism-src' >> "$GITHUB_ENV"
+          fi
+      - name: Prepare Android SDK
+        shell: bash
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          if [ ! -f "$SDK/platforms/android-35/android.jar" ] || [ ! -x "$SDK/build-tools/35.0.0/aapt2" ]; then
+            SDKMANAGER="$(find "$SDK/cmdline-tools" -type f -path '*/bin/sdkmanager' | sort -V | tail -n 1)"
+            test -n "$SDKMANAGER"
+            (set +o pipefail; yes | "$SDKMANAGER" --sdk_root="$SDK" --licenses)
+            "$SDKMANAGER" --sdk_root="$SDK" 'platforms;android-35' 'build-tools;35.0.0'
+          fi
+          test -f "$SDK/platforms/android-35/android.jar"
+          test -x "$SDK/build-tools/35.0.0/aapt2"
+          printf 'sdk.dir=%s\n' "$SDK" > "$PROJECT/local.properties"
+      - name: Test metrics and command guards
+        run: |
+          cd "$PROJECT"
+          mkdir -p /tmp/prism-tests
+          javac -d /tmp/prism-tests app/src/main/java/dev/prism/system/{Metrics,Commands}.java tests/MetricsTest.java
+          java -cp /tmp/prism-tests dev.prism.system.MetricsTest
+      - name: Build APK
+        run: |
+          cd "$PROJECT"
+          gradle --no-daemon :app:assembleDebug
+      - name: Verify APK manifest
+        shell: bash
+        run: |
+          APK="$PROJECT/app/build/outputs/apk/debug/app-debug.apk"
+          AAPT="$ANDROID_HOME/build-tools/35.0.0/aapt"
+          "$AAPT" dump badging "$APK" > /tmp/prism-badging.txt
+          cat /tmp/prism-badging.txt
+          if grep -q 'launchable-activity:' /tmp/prism-badging.txt; then echo 'Unexpected launcher entry'; exit 1; fi
+          if grep -q "android.permission.INTERNET" /tmp/prism-badging.txt; then echo 'Unexpected internet permission'; exit 1; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Prism-System-APK
+          path: ${{ env.PROJECT }}/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
